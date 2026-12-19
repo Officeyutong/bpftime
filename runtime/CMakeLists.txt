@@ -58,12 +58,9 @@ set(sources
   src/handler/map_handler.cpp
   src/handler/perf_event_handler.cpp
   src/handler/prog_handler.cpp
-  src/handler/epoll_handler.cpp
-  src/handler/memfd_handler.cpp
-  
+
   src/bpftime_shm.cpp
   src/bpftime_shm_internal.cpp
-  src/bpftime_shm_json.cpp
   src/bpftime_prog.cpp
   src/bpftime_config.cpp
   src/ufunc.cpp
@@ -72,21 +69,20 @@ set(sources
 
   src/bpf_map/userspace/array_map.cpp
   src/bpf_map/userspace/fix_hash_map.cpp
-  src/bpf_map/userspace/var_hash_map.cpp
   src/bpf_map/userspace/ringbuf_map.cpp
   src/bpf_map/userspace/perf_event_array_map.cpp
   src/bpf_map/userspace/per_cpu_array_map.cpp
   src/bpf_map/userspace/per_cpu_hash_map.cpp
   src/bpf_map/userspace/prog_array.cpp
   src/bpf_map/userspace/stack_trace_map.cpp
-  src/bpf_map/userspace/lru_var_hash_map.cpp
 
-  src/bpf_map/userspace/queue.cpp
-  src/bpf_map/userspace/stack.cpp
-  src/bpf_map/userspace/bloom_filter.cpp
   src/bpf_map/userspace/lpm_trie_map.cpp
   extension/extension_helper.cpp
 )
+
+if(BPFTIME_ENABLE_CUDA_ATTACH OR BPFTIME_ENABLE_ROCM_ATTACH)
+  list(APPEND sources src/attach/bpf_attach_ctx_gpu.cpp)
+endif()
 
 if(${BPFTIME_ENABLE_CUDA_ATTACH})
   list(APPEND sources src/attach/bpf_attach_ctx_cuda.cpp)
@@ -96,7 +92,7 @@ if(${BPFTIME_ENABLE_CUDA_ATTACH})
   list(APPEND sources src/bpf_map/gpu/nv_gpu_shared_array_map.cpp)
   list(APPEND sources src/bpf_map/gpu/nv_gpu_ringbuf_map.cpp)
   list(APPEND sources src/bpf_map/gpu_kernel_shared/array_map_kernel_gpu.cpp)
-  list(APPEND sources src/bpf_map/gpu/nv_gpu_shared_hash_map.cpp)    
+  list(APPEND sources src/bpf_map/gpu/nv_gpu_shared_hash_map.cpp)
   # HOST-based GPU maps (for Tegra/platforms without CUDA IPC)
   list(APPEND sources src/bpf_map/gpu/nv_gpu_array_host_map.cpp)
   list(APPEND sources src/bpf_map/gpu/nv_gpu_shared_array_host_map.cpp)
@@ -171,6 +167,9 @@ endif()
 
 if(UNIX AND NOT APPLE)
   target_link_libraries(${PROJECT_NAME} PUBLIC ${CMAKE_DL_LIBS})
+  # glibc before 2.34 keeps shm_open/shm_unlink (used by the shared-memory
+  # runtime) in librt; newer glibc and Darwin libSystem export them from libc.
+  target_link_libraries(${PROJECT_NAME} PUBLIC rt)
 endif()
 
 
@@ -186,21 +185,31 @@ if(${BPFTIME_ENABLE_CUDA_ATTACH})
   target_link_libraries(${PROJECT_NAME} PUBLIC bpftime_vm_compat llvmbpf_vm bpftime_nv_attach_impl)
   target_include_directories(${PROJECT_NAME} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../vm/llvm-jit/include)
 endif()
+if(${BPFTIME_ENABLE_ROCM_ATTACH})
+  include(../cmake/rocm.cmake)
+  find_rocm()
+  message(STATUS "runtime rocm libs= ${ROCM_LIBS}")
+  target_include_directories(${PROJECT_NAME} PUBLIC ${ROCM_INCLUDE_PATH} ${ROCM_ATTACH_IMPL_INCLUDE})
+  target_link_directories(${PROJECT_NAME} PUBLIC ${ROCM_LIBRARY_PATH})
+  target_link_libraries(${PROJECT_NAME} PUBLIC ${ROCM_LIBS} bpftime_rocm_attach_impl)
+  target_compile_definitions(${PROJECT_NAME} PUBLIC BPFTIME_ENABLE_ROCM_ATTACH=1)
+  add_dependencies(${PROJECT_NAME} bpftime_vm_compat llvmbpf_vm bpftime_rocm_attach_impl)
+  target_link_libraries(${PROJECT_NAME} PUBLIC bpftime_vm_compat llvmbpf_vm bpftime_rocm_attach_impl)
+  target_include_directories(${PROJECT_NAME} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../vm/llvm-jit/include)
+endif()
+
 set(RUNTIME_DEPS bpftime_vm spdlog::spdlog bpftime_base_attach_impl)
 if(BPFTIME_ENABLE_FRIDA)
   list(APPEND RUNTIME_DEPS FridaGum)
 endif()
 if(${BPFTIME_BUILD_WITH_LIBBPF})
-  list(APPEND RUNTIME_DEPS libbpf)
+  # copy_headers materialises the libbpf uapi headers into ${LIBBPF_INCLUDE_DIRS},
+  # which the sources below include as "linux/perf_event.h". Depending only on
+  # `libbpf` (the download step) leaves the copies racing the compile, so a
+  # partially written header surfaces as "unterminated #ifndef".
+  list(APPEND RUNTIME_DEPS libbpf copy_headers)
 endif()
 add_dependencies(${PROJECT_NAME} ${RUNTIME_DEPS})
-
-if(BPFTIME_ENABLE_IOURING_EXT)
-  target_link_libraries(${PROJECT_NAME}
-    PUBLIC
-    uring
-  )
-endif()
 
 if(${ENABLE_EBPF_VERIFIER})
   target_include_directories(${PROJECT_NAME} PRIVATE ${BPFTIME_VERIFIER_INCLUDE})
@@ -237,6 +246,12 @@ if(APPLE)
   find_library(RESOLV_LIBRARY resolv)
   mark_as_advanced(COCOA_LIBRARY FOUNDATION_LIBRARY APPKIT_LIBRARY COREF_LIBRARY RESOLV_LIBRARY)
   set(EXTRA_LIBS ${COCOA_LIBRARY} ${FOUNDATION_LIBRARY} ${APPKIT_LIBRARY} ${COREF_LIBRARY} ${RESOLV_LIBRARY})
+  # Linux uapi constants (enum bpf_map_type, map/stack flags) have no native
+  # Darwin header. Provide them via the cross-platform compat shim; placed first
+  # so "linux/bpf.h" resolves here instead of failing on Apple. Linux builds do
+  # not add this path and keep using the genuine kernel header.
+  target_include_directories(${PROJECT_NAME} BEFORE PUBLIC
+			     ${CMAKE_CURRENT_SOURCE_DIR}/compat/darwin/include)
 endif()
 
 set(RUNTIME_LINK_LIBS
@@ -264,6 +279,15 @@ endif()
 target_link_libraries(${PROJECT_NAME} PUBLIC ${RUNTIME_LINK_LIBS})
 target_include_directories(${PROJECT_NAME} PUBLIC ${RUNTIME_INCLUDE_DIRS})
 
+# Lookup and helper paths run while libc may hold the allocator lock, so a
+# general-dynamic TLS access that reaches __tls_get_addr can re-enter malloc and
+# hang. The agent already places its PT_TLS segment in static TLS (its
+# attach-time variables are initial-exec), so compiling the runtime the same
+# way only removes __tls_get_addr calls and adds no static TLS.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT MSVC)
+  target_compile_options(${PROJECT_NAME} PRIVATE -ftls-model=initial-exec)
+endif()
+
 message(DEBUG "Successfully added all dependencies and linked against them.")
 
 set(BPFTIME_RUNTIME_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -273,15 +297,17 @@ if(BPFTIME_BUILD_WITH_LIBBPF)
 endif()
 
 add_subdirectory(agent)
-add_subdirectory(syscall-server)
+
+if(BPFTIME_ENABLE_FUZZING)
+  add_subdirectory(fuzz)
+endif()
 
 #
 # Unit testing setup
 #
 if(BPFTIME_ENABLE_UNIT_TESTING AND BPFTIME_BUILD_WITH_LIBBPF)
   enable_testing()
-  message(STATUS "Build unit tests for the runtime. Tests should always be found in the test folder\n")
-  add_subdirectory(test)
+  message(STATUS "Build unit tests for the runtime. Tests should always be found in the unit-test folder\n")
   add_subdirectory(unit-test)
 endif()
 

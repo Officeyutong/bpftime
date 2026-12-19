@@ -1,4 +1,5 @@
 #include "bpftime_internal.h"
+#include "ebpf_inst.h"
 #if BPFTIME_HAVE_TRAP_UPROBE_ATTACH
 #include "trap_uprobe_attach_impl.hpp"
 #include "trap_attach_utils.hpp"
@@ -138,7 +139,8 @@ TEST_CASE("Test probing internal functions with the trap backend")
 // A native callback's implementation is a caller contract. Runtime-managed
 // BPF programs are checked before attach, including helper implementations
 // registered under an otherwise safe helper ID.
-static uint64_t unaudited_helper(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
+static uint64_t unaudited_helper(uint64_t, uint64_t, uint64_t, uint64_t,
+				 uint64_t) noexcept
 {
 	return 123;
 }
@@ -155,7 +157,7 @@ TEST_CASE("Trap BPF admission rejects unaudited helper implementations")
 		};
 		bpftime_prog prog(code, 2, "unaudited", config);
 		REQUIRE(prog.bpftime_prog_register_raw_helper({
-			(unsigned)helper, "unaudited", (void *)unaudited_helper }) == 0);
+			(unsigned)helper, "unaudited", unaudited_helper }) == 0);
 		REQUIRE(prog.bpftime_prog_load(false) == 0);
 		REQUIRE(prog.prepare_for_signal_execution() == -ENOTSUP);
 		// Ordinary execution retains its previous helper support.
@@ -165,6 +167,51 @@ TEST_CASE("Trap BPF admission rejects unaudited helper implementations")
 		REQUIRE(ret == 123);
 	}
 }
+
+#if defined(__x86_64__) && BPFTIME_UBPF_JIT
+TEST_CASE("uBPF x86 r0 fetch atomic falls back and cannot enter a trap JIT")
+{
+	const ebpf_inst code[] = {
+		{ .code = EBPF_OP_MOV64_REG, .dst_reg = 0, .src_reg = 1 },
+		{ .code = EBPF_OP_MOV64_IMM, .dst_reg = 2, .imm = 1 },
+		{ .code = EBPF_ATOMIC_OPCODE_64, .dst_reg = 0, .src_reg = 2,
+		  .imm = EBPF_ATOMIC_ADD | EBPF_FETCH },
+		{ .code = EBPF_OP_MOV64_REG, .dst_reg = 0, .src_reg = 2 },
+		{ .code = EBPF_OP_EXIT },
+	};
+	runtime_config config;
+	config.set_vm_name("ubpf");
+	bpftime_prog prog(code, sizeof(code) / sizeof(code[0]), "unsafe_r0_fetch", config);
+	// A normal JIT request must fail over to the safe interpreter.
+	REQUIRE(prog.bpftime_prog_load(true) == 0);
+	// Trap admission must not invoke the same known-unsafe JIT compile site.
+	REQUIRE(prog.prepare_for_signal_execution() == -ENOTSUP);
+	uint64_t cell = 41, previous = 0;
+	REQUIRE(prog.bpftime_prog_exec(&cell, sizeof(cell), &previous) == 0);
+	REQUIRE(cell == 42);
+	REQUIRE(previous == 41);
+}
+
+TEST_CASE("uBPF x86 non-r0 fetch atomic remains eligible for trap JIT")
+{
+	const ebpf_inst code[] = {
+		{ .code = EBPF_OP_MOV64_IMM, .dst_reg = 2, .imm = 1 },
+		{ .code = EBPF_ATOMIC_OPCODE_64, .dst_reg = 1, .src_reg = 2,
+		  .imm = EBPF_ATOMIC_ADD | EBPF_FETCH },
+		{ .code = EBPF_OP_MOV64_REG, .dst_reg = 0, .src_reg = 2 },
+		{ .code = EBPF_OP_EXIT },
+	};
+	runtime_config config;
+	config.set_vm_name("ubpf");
+	bpftime_prog prog(code, sizeof(code) / sizeof(code[0]), "safe_r1_fetch", config);
+	REQUIRE(prog.bpftime_prog_load(false) == 0);
+	REQUIRE(prog.prepare_for_signal_execution() == 0);
+	uint64_t cell = 41, previous = 0;
+	REQUIRE(prog.bpftime_prog_exec(&cell, sizeof(cell), &previous) == 0);
+	REQUIRE(cell == 42);
+	REQUIRE(previous == 41);
+}
+#endif
 
 TEST_CASE("Trap runtime links reject unsafe programs before patching code")
 {
@@ -185,7 +232,7 @@ TEST_CASE("Trap runtime links reject unsafe programs before patching code")
 			"admission", 0), segment) >= 0);
 		bpf_perf_event_handler event(false, 0, -1, "", 0, segment);
 		event.enable();
-		REQUIRE(manager->set_handler(1, event, segment) >= 0);
+		REQUIRE(manager->set_handler(1, std::move(event), segment) >= 0);
 		REQUIRE(manager->set_handler(2, bpf_link_handler(0, 1), segment) >= 0);
 		auto *target = (void *)__bpftime_test_uprobe_with_ebpf_trap__my_function;
 		uint8_t original[4];

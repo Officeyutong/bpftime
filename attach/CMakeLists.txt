@@ -12,6 +12,9 @@ endif()
 add_subdirectory(simple_attach_impl)
 if(UNIX AND NOT APPLE)
   add_subdirectory(syscall_trace_attach_impl)
+  # seccomp USER_NOTIF capture moved into syscall-server; the rootless
+  # path must not pull in this attach tree (frida/capstone). See
+  # runtime/README.md and attach/README.md for the dependency boundary.
   if(BPFTIME_ENABLE_FRIDA)
     add_subdirectory(text_segment_transformer)
   endif()
@@ -19,5 +22,24 @@ if(UNIX AND NOT APPLE)
   if(${BPFTIME_ENABLE_CUDA_ATTACH})
     add_subdirectory(nv_attach_impl)
   endif()
+  if(BPFTIME_ENABLE_ROCM_ATTACH OR BPFTIME_BUILD_LUTHIER_EXAMPLES)
+    add_subdirectory(rocm_attach_impl)
+  endif()
   
+endif()
+
+if(NOT MSVC)
+  # Enable -fno-exceptions target-wide across every attach production library.
+  foreach(_target IN ITEMS
+      bpftime_frida_uprobe_attach_impl
+      bpftime_trap_uprobe_attach_impl
+      bpftime_simple_attach_impl
+      bpftime_syscall_trace_attach_impl
+      bpftime_text_segment_transformer
+      bpftime_nv_attach_impl
+      bpftime_rocm_attach_impl)
+    if(TARGET ${_target})
+      target_compile_options(${_target} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
+    endif()
+  endforeach()
 endif()

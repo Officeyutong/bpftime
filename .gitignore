@@ -1,4 +1,6 @@
 [Bb]uild*/*
+# ccache output used by CI composite action (.github/actions/ccache)
+.ccache/
 [Dd]ocs/*
 CMakeCache.*
 CMakeFiles/*
@@ -52,7 +54,6 @@ third_party/phaole1
 output_metrics.json
 perf.data
 perf.data.old
-/build-mpk
 /wasm-micro-runtime
 benchmark-logs-error.txt
 
@@ -63,3 +64,6 @@ example/attach_implementation/benchmark/wasm-micro-runtime/
 build
 target
 /.agents/skills/
+
+# Runtime BPF build output
+/runtime/test/bpf/.output/

@@ -31,6 +31,20 @@ project(
 include(cmake/CompilerWarnings.cmake)
 include(cmake/StandardSettings.cmake)
 
+if(BPFTIME_ENABLE_ROCM_ATTACH AND BPFTIME_ENABLE_CUDA_ATTACH)
+  message(FATAL_ERROR "BPFTIME_ENABLE_ROCM_ATTACH and BPFTIME_ENABLE_CUDA_ATTACH cannot both be enabled: ROCm attach requires Luthier's LLVM toolchain. Configure separate build directories for ROCm and CUDA")
+endif()
+
+# Select LLVM before vm/ discovers it. Luthier uses private LLVM APIs.
+if(BPFTIME_ENABLE_ROCM_ATTACH)
+  include(cmake/rocm_llvm.cmake)
+  # Package ROCm libraries may live outside the loader's default search paths.
+  # Preserve the selected installation for the CLI and injected libraries;
+  # CMake otherwise strips their automatically generated build RPATH at install.
+  list(APPEND CMAKE_INSTALL_RPATH "${BPFTIME_ROCM_ROOT}/lib")
+  list(REMOVE_DUPLICATES CMAKE_INSTALL_RPATH)
+endif()
+
 if(BPFTIME_ENABLE_UNIT_TESTING OR
    (BPFTIME_ENABLE_TRAP_UPROBE AND
     (NOT DEFINED BPFTIME_TRAP_ATTACH_BUILD_TESTS OR BPFTIME_TRAP_ATTACH_BUILD_TESTS)))
@@ -142,32 +156,44 @@ endif()
 set(CMAKE_POSITION_INDEPENDENT_CODE YES)
 
 if(${ENABLE_EBPF_VERIFIER})
+  # ebpf-verifier fetches its own Catch2 (v3.0.1), which then serves every
+  # test target; use the pinned submodule instead so all tests build.
+  set(FETCHCONTENT_SOURCE_DIR_CATCH2 "${CMAKE_CURRENT_SOURCE_DIR}/third_party/Catch2"
+    CACHE PATH "Catch2 source used by FetchContent")
   add_subdirectory(bpftime-verifier)
 else()
   message(STATUS "Skipping ebpf verifier")
 
   # Catch2
-  if(NOT DEFINED Catch2_INCLUDE)
-    message(STATUS "Adding Catch2 by subdirectory")
-    add_subdirectory(third_party/Catch2)
-  endif()
+  message(STATUS "Adding Catch2 by subdirectory")
+  add_subdirectory(third_party/Catch2)
 endif()
 
-# spdlog
+# spdlog: compile without C++ exceptions (exports SPDLOG_NO_EXCEPTIONS and FMT_EXCEPTIONS=0)
+set(SPDLOG_NO_EXCEPTIONS ON CACHE BOOL "Compile spdlog without C++ exceptions" FORCE)
 add_subdirectory(third_party/spdlog)
 
 if(NOT DEFINED SPDLOG_ACTIVE_LEVEL)
-  add_compile_definitions(SPDLOG_ACTIVE_LEVEL=SPDLOG_LEVEL_TRACE)
-  message(STATUS "Setting SPDLOG_ACTIVE_LEVEL to SPDLOG_LEVEL_TRACE")
-else()
-  add_compile_definitions(SPDLOG_ACTIVE_LEVEL=${SPDLOG_ACTIVE_LEVEL})
+  # spdlog evaluates SPDLOG_ACTIVE_LEVEL at compile time: log calls at or
+  # below this level are compiled out entirely. Debug builds keep TRACE for
+  # development, while optimized builds drop DEBUG/TRACE from hot paths (BPF
+  # program execution, syscall/attach callbacks), where formatting the log
+  # arguments would otherwise run on every event even when logging is off.
+  set(SPDLOG_ACTIVE_LEVEL
+      "$<IF:$<CONFIG:Debug>,SPDLOG_LEVEL_TRACE,SPDLOG_LEVEL_INFO>")
   message(STATUS "Setting SPDLOG_ACTIVE_LEVEL to ${SPDLOG_ACTIVE_LEVEL}")
 endif()
+add_compile_definitions(SPDLOG_ACTIVE_LEVEL=${SPDLOG_ACTIVE_LEVEL})
+message(STATUS "SPDLOG_ACTIVE_LEVEL=${SPDLOG_ACTIVE_LEVEL} (override with -DSPDLOG_ACTIVE_LEVEL=...)")
 
 set(SPDLOG_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/spdlog/include)
 
 if(BPFTIME_ENABLE_CUDA_ATTACH)
   add_compile_definitions(BPFTIME_ENABLE_CUDA_ATTACH=1)
+endif()
+
+if(BPFTIME_ENABLE_ROCM_ATTACH)
+  add_compile_definitions(BPFTIME_ENABLE_ROCM_ATTACH=1)
 endif()
 
 if(BPFTIME_ENABLE_GDRCOPY)
@@ -184,6 +210,21 @@ add_subdirectory(vm)
 add_subdirectory(attach)
 
 add_subdirectory(runtime)
+
+# The syscall server is a top-level component: it links the `runtime`
+# target but stays outside runtime/ so the injected agent core remains
+# self-contained and the fake kernel can be reasoned about independently.
+add_subdirectory(syscall-server)
+
+option(BPFTIME_BUILD_RUNTIME_LIBRARY_EXAMPLE "Build the direct runtime-library example" OFF)
+if(BPFTIME_BUILD_RUNTIME_LIBRARY_EXAMPLE)
+  add_subdirectory(example/runtime_library)
+endif()
+
+option(BPFTIME_BUILD_MACOS_EXAMPLE "Build the macOS userspace uprobe + eBPF map example" OFF)
+if(BPFTIME_BUILD_MACOS_EXAMPLE)
+  add_subdirectory(example/macos)
+endif()
 
 # option to use probe read/write checks
 if(ENABLE_PROBE_READ_CHECK)
@@ -234,13 +275,21 @@ if(${BPFTIME_BUILD_STATIC_LIB})
 
   bpftime_add_static_lib_component_command(runtime)
   bpftime_add_static_lib_component_command(spdlog)
+  add_library(bpftime_shm_json_obj OBJECT tools/bpftimetool/bpftime_shm_json.cpp)
+  set_property(TARGET bpftime_shm_json_obj PROPERTY CXX_STANDARD 20)
+  set_property(TARGET bpftime_shm_json_obj PROPERTY POSITION_INDEPENDENT_CODE ON)
+  target_link_libraries(bpftime_shm_json_obj PRIVATE runtime)
+  if(${ENABLE_EBPF_VERIFIER})
+    target_compile_definitions(bpftime_shm_json_obj PRIVATE ENABLE_BPFTIME_VERIFIER)
+    target_link_libraries(bpftime_shm_json_obj PRIVATE bpftime-verifier)
+  endif()
   add_custom_command(OUTPUT "libbpftime.a"
     ${BPFTIME_STATIC_LIB_AR_CMDS}
     ${BPFTIME_STATIC_LLVM_LIB_AR_CMDS}
-    COMMAND ${CMAKE_AR} -qcs libbpftime.a objs/*/*.o
+    COMMAND ${CMAKE_AR} -qcs libbpftime.a objs/*/*.o $<TARGET_OBJECTS:bpftime_shm_json_obj>
     COMMAND ${CMAKE_COMMAND} -E remove_directory objs
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-    DEPENDS ${BPFTIME_STATIC_LIB_DEPS}
+    DEPENDS ${BPFTIME_STATIC_LIB_DEPS} bpftime_shm_json_obj
   )
   add_custom_target(bpftime_static_target ALL DEPENDS "libbpftime.a")
   add_library(bpftime_static STATIC IMPORTED GLOBAL)
@@ -254,10 +303,6 @@ if(${BPFTIME_BUILD_STATIC_LIB})
   install(FILES ${CMAKE_CURRENT_BINARY_DIR}/libbpftime.a
     DESTINATION ~/.bpftime
   )
-endif()
-
-if(${BUILD_BPFTIME_DAEMON} AND ${BPFTIME_BUILD_WITH_LIBBPF})
-  add_subdirectory(daemon)
 endif()
 
 add_subdirectory(tools)

@@ -37,6 +37,12 @@ constexpr size_t URET_STACK_DEPTH = 128;
 // How far an out-of-line slot may be from the probed code.
 constexpr intptr_t NEAR_DISTANCE = (intptr_t)1 << 30;
 
+// BPF/probe callbacks that returned a negative error while running on the
+// SIGTRAP handler frame. A signal handler must not log (spdlog can
+// lock/allocate), so failures are counted lock-free here and exposed via
+// trap_callback_exception_count() for tests/diagnostics.
+std::atomic<uint64_t> callback_exception_count{ 0 };
+
 // A user facing attach entry. Owned by the engine so that an in-flight
 // signal handler on another thread can never observe a destroyed entry.
 struct attach_entry {
@@ -56,18 +62,23 @@ struct attach_entry {
 		};
 		active_callbacks.fetch_add(1);
 		callback_scope scope{ active_callbacks };
-		if (!enabled.load())
+		if (!enabled.load() ||
+		    process_attach_callbacks_suppressed.load(
+			    std::memory_order_acquire))
 			return;
 		current_signal_callback->function_ip =
 			(callback_index == ATTACH_UPROBE_INDEX ||
 			 callback_index == ATTACH_URETPROBE_INDEX) ? function : 0;
-		if (std::holds_alternative<callback_variant>(callback)) {
-			std::get<callback_index>(
-				std::get<callback_variant>(callback))(regs);
-		} else {
-			auto &args = std::get<ebpf_callback_args>(callback);
+		if (const auto *variant =
+			    std::get_if<callback_variant>(&callback)) {
+			if (auto *fn = std::get_if<callback_index>(variant))
+				(*fn)(regs);
+		} else if (const auto *args =
+				   std::get_if<ebpf_callback_args>(&callback)) {
 			uint64_t ret = 0;
-			args.ebpf_cb((void *)&regs, sizeof(regs), &ret);
+			if (args->ebpf_cb((void *)&regs, sizeof(regs), &ret) < 0)
+				callback_exception_count.fetch_add(
+					1, std::memory_order_relaxed);
 		}
 	}
 };
@@ -193,7 +204,7 @@ void release_idle_slot()
 	}
 }
 
-void set_override(uint64_t ctx, uint64_t value)
+void set_override(uint64_t ctx, uint64_t value) noexcept
 {
 	if (tl_slot) {
 		tl_slot->override.is_overrided = true;
@@ -927,26 +938,23 @@ void trap_engine::handle_hit(probe_site *site, ucontext_t *uc)
 		tl_slot->current_sp = arch::get_sp(uc);
 		tl_slot->phase = 1;
 		bool overrided = false;
-		try {
-			if (site->has_override) {
-				tl_slot->override = override_state{};
-				tl_slot->callback.override_return = set_override;
-				for (auto *e : site->entries) {
-					if (e->type == ATTACH_UPROBE_OVERRIDE) {
-						e->run<ATTACH_UPROBE_OVERRIDE_INDEX>(
-							regs);
-						break;
-					}
-				}
-				tl_slot->callback.override_return = nullptr;
-				overrided = tl_slot->override.is_overrided;
-			} else {
-				for (auto *e : site->entries) {
-					if (e->type == ATTACH_UPROBE)
-						e->run<ATTACH_UPROBE_INDEX>(regs);
+		if (site->has_override) {
+			tl_slot->override = override_state{};
+			tl_slot->callback.override_return = set_override;
+			for (auto *e : site->entries) {
+				if (e->type == ATTACH_UPROBE_OVERRIDE) {
+					e->run<ATTACH_UPROBE_OVERRIDE_INDEX>(
+						regs);
+					break;
 				}
 			}
-		} catch (...) {
+			tl_slot->callback.override_return = nullptr;
+			overrided = tl_slot->override.is_overrided;
+		} else {
+			for (auto *e : site->entries) {
+				if (e->type == ATTACH_UPROBE)
+					e->run<ATTACH_UPROBE_INDEX>(regs);
+			}
 		}
 		current_signal_callback = nullptr;
 		tl_slot->callback.override_return = nullptr;
@@ -1004,12 +1012,9 @@ void trap_engine::handle_return(ucontext_t *uc)
 	tl_slot->current_sp = arch::get_sp(uc);
 	tl_slot->phase = 2;
 	tl_slot->return_value = arch::get_return_value(uc);
-	try {
-		for (auto *e : site->entries) {
-			if (e->type == ATTACH_URETPROBE)
-				e->run<ATTACH_URETPROBE_INDEX>(regs);
-		}
-	} catch (...) {
+	for (auto *e : site->entries) {
+		if (e->type == ATTACH_URETPROBE)
+			e->run<ATTACH_URETPROBE_INDEX>(regs);
 	}
 	current_signal_callback = nullptr;
 	tl_slot->phase = 0;
@@ -1043,7 +1048,6 @@ void trap_engine::chain_previous(int sig, siginfo_t *info, void *ctx)
 //   4. none of the above     → forward to previous handler
 void trap_engine::on_sigtrap(int sig, siginfo_t *info, void *ctx)
 {
-	int saved_errno = errno;
 	++signal_handler_depth;
 	auto *uc = (ucontext_t *)ctx;
 	trap_engine &engine = trap_engine::get();
@@ -1065,7 +1069,6 @@ void trap_engine::on_sigtrap(int sig, siginfo_t *info, void *ctx)
 	}
 	release_idle_slot();
 	--signal_handler_depth;
-	errno = saved_errno;
 }
 
 } // namespace
@@ -1097,6 +1100,11 @@ uint64_t bpftime::attach::trap::split_write_count()
 uint64_t bpftime::attach::trap::thread_slot_exhaustion_count()
 {
 	return exhausted_slots.load(std::memory_order_relaxed);
+}
+
+uint64_t bpftime::attach::trap::trap_callback_exception_count()
+{
+	return callback_exception_count.load(std::memory_order_relaxed);
 }
 
 std::optional<std::string>
@@ -1134,10 +1142,12 @@ int trap_attach_impl::attach_at(void *func_addr, attach_entry_callback &&cb)
 {
 	if (current_signal_callback)
 		return -EOPNOTSUPP;
-	const bool callable = std::holds_alternative<callback_variant>(cb) ?
+	const auto *variant = std::get_if<callback_variant>(&cb);
+	const auto *args = std::get_if<ebpf_callback_args>(&cb);
+	const bool callable = variant ?
 		std::visit([](const auto &fn) { return bool(fn); },
-			   std::get<callback_variant>(cb)) :
-		bool(std::get<ebpf_callback_args>(cb).ebpf_cb);
+			   *variant) :
+		(args && bool(args->ebpf_cb));
 	if (!callable)
 		return -EINVAL;
 	if (func_addr == nullptr) {
@@ -1145,11 +1155,10 @@ int trap_attach_impl::attach_at(void *func_addr, attach_entry_callback &&cb)
 		return -EINVAL;
 	}
 	int type;
-	if (std::holds_alternative<callback_variant>(cb))
-		type = from_cb_idx_to_attach_type(
-			(int)std::get<callback_variant>(cb).index());
+	if (variant)
+		type = from_cb_idx_to_attach_type((int)variant->index());
 	else
-		type = std::get<ebpf_callback_args>(cb).attach_type;
+		type = args->attach_type;
 	int id = allocate_id();
 	int res = trap_engine::get().attach(this, id, (uintptr_t)func_addr,
 					    std::move(cb), type);
@@ -1225,7 +1234,7 @@ int trap_attach_impl::detach_by_id(int id)
 	return res;
 }
 
-extern "C" uint64_t bpftime_set_retval(uint64_t value);
+extern "C" uint64_t bpftime_set_retval(uint64_t value) noexcept;
 
 int trap_attach_impl::create_attach_with_ebpf_callback(
 	ebpf_run_callback &&cb, const attach_private_data &private_data,
@@ -1291,11 +1300,11 @@ void trap_attach_impl::register_custom_helpers(
 	ebpf_helper_register_callback register_callback)
 {
 	register_callback(BPF_FUNC_get_func_arg, "bpf_get_func_arg",
-			  (void *)bpftime_trap_get_func_arg);
+			  bpftime_trap_get_func_arg);
 	register_callback(BPF_FUNC_get_func_ret, "bpf_get_func_ret_id",
-			  (void *)bpftime_trap_get_func_ret);
+			  bpftime_trap_get_func_ret);
 	register_callback(BPF_FUNC_get_retval, "bpf_get_retval",
-			  (void *)bpftime_trap_get_retval);
+			  bpftime_trap_get_retval);
 }
 
 void *trap_attach_impl::call_attach_specific_function(const std::string &, void *)
@@ -1307,7 +1316,7 @@ void *trap_attach_impl::call_attach_specific_function(const std::string &, void 
 extern "C" uint64_t
 bpftime::attach::trap::bpftime_trap_get_func_arg(uint64_t, uint32_t n,
 						 uint64_t *value, uint64_t,
-						 uint64_t)
+						 uint64_t) noexcept
 {
 	if (!tl_slot || tl_slot->current_regs == nullptr) {
 		return -EINVAL;
@@ -1320,7 +1329,8 @@ bpftime::attach::trap::bpftime_trap_get_func_arg(uint64_t, uint32_t n,
 
 extern "C" uint64_t
 bpftime::attach::trap::bpftime_trap_get_func_ret(uint64_t, uint64_t *value,
-						 uint64_t, uint64_t, uint64_t)
+						 uint64_t, uint64_t,
+						 uint64_t) noexcept
 {
 	if (!tl_slot || tl_slot->phase != 2) {
 		return -EOPNOTSUPP;
@@ -1329,11 +1339,8 @@ bpftime::attach::trap::bpftime_trap_get_func_ret(uint64_t, uint64_t *value,
 	return 0;
 }
 
-extern "C" uint64_t bpftime::attach::trap::bpftime_trap_get_retval(uint64_t,
-								    uint64_t,
-								    uint64_t,
-								    uint64_t,
-								    uint64_t)
+extern "C" uint64_t bpftime::attach::trap::bpftime_trap_get_retval(
+	uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) noexcept
 {
 	if (!tl_slot || tl_slot->phase != 2) {
 		return -EOPNOTSUPP;

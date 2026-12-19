@@ -71,6 +71,12 @@ std::optional<std::string> check_probe_target(const void *func_addr);
 uint64_t split_write_count();
 // Skipped probe hits when all preallocated thread slots were occupied.
 uint64_t thread_slot_exhaustion_count();
+// Number of eBPF probe callbacks that returned a negative error code while
+// running on the SIGTRAP handler frame. Callbacks registered with
+// create_uprobe_at / create_uretprobe_at / create_uprobe_override_at must not
+// throw (C++ exceptions are disabled across attach backends and would unwind
+// through the signal frame).
+uint64_t trap_callback_exception_count();
 
 class trap_attach_impl final : public base_attach_impl {
     public:
@@ -115,11 +121,12 @@ class trap_attach_impl final : public base_attach_impl {
 // Helper implementations registered through register_custom_helpers
 extern "C" uint64_t bpftime_trap_get_func_arg(uint64_t ctx, uint32_t n,
 					      uint64_t *value, uint64_t,
-					      uint64_t);
+					      uint64_t) noexcept;
 extern "C" uint64_t bpftime_trap_get_func_ret(uint64_t ctx, uint64_t *value,
-					      uint64_t, uint64_t, uint64_t);
+					      uint64_t, uint64_t,
+					      uint64_t) noexcept;
 extern "C" uint64_t bpftime_trap_get_retval(uint64_t, uint64_t, uint64_t,
-					    uint64_t, uint64_t);
+					    uint64_t, uint64_t) noexcept;
 } // namespace trap
 } // namespace attach
 } // namespace bpftime

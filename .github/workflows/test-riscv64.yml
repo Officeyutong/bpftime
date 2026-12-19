@@ -6,6 +6,7 @@ on:
     branches: [master]
     paths:
       - ".github/workflows/test-riscv64.yml"
+      - ".github/actions/ccache/**"
       - "attach/base_attach_impl/**"
       - "attach/trap_uprobe_attach_impl/**"
       - "attach/CMakeLists.txt"
@@ -27,6 +28,7 @@ on:
     branches: [master]
     paths:
       - ".github/workflows/test-riscv64.yml"
+      - ".github/actions/ccache/**"
       - "attach/base_attach_impl/**"
       - "attach/trap_uprobe_attach_impl/**"
       - "attach/CMakeLists.txt"
@@ -44,22 +46,48 @@ on:
       - "cmake/StandardSettings.cmake"
       - "cmake/riscv64-toolchain.cmake"
       - "CMakeLists.txt"
+      # Documentation-only changes do not start this workflow.
+      - "!**.md"
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:
+  pick-runner:
+    uses: ./.github/workflows/pick-runner.yml
+    permissions:
+      actions: read
+    with:
+      hosted: ubuntu-24.04
+      jobs: ${{ github.event_name == 'pull_request' && 1 || 2 }}
+
   cross-build-and-test:
-    runs-on: ubuntu-24.04
+    needs: pick-runner
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runner || '"ubuntu-24.04"') }}
     strategy:
+      # Keep every matrix leg independent: one flaky leg must not cancel
+      # the others and hide their real results (GitHub defaults to true).
+      fail-fast: false
       matrix:
-        build_type: [Debug, Release]
+        # PRs validate Release under qemu-user; Debug + Release both run on
+        # master pushes and manual dispatch.
+        build_type: ${{ fromJSON(github.event_name == 'pull_request' && '["Release"]' || '["Debug","Release"]') }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+      - name: Initialize required submodules
+        run: |
+          git submodule update --init --depth 1 third_party/bpftool third_party/spdlog third_party/argparse third_party/Catch2 third_party/ubpf vm/llvm-jit
+          git -C third_party/bpftool submodule update --init --depth 1 libbpf
+          git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
+      - name: Enable ccache
+        uses: ./.github/actions/ccache
         with:
-          submodules: recursive
+          variant: riscv64
 
       - name: Install cross toolchain and qemu-user
         run: |
@@ -80,7 +108,6 @@ jobs:
             -DCMAKE_TOOLCHAIN_FILE=cmake/riscv64-toolchain.cmake \
             -DCMAKE_SYSROOT="$PKG_CONFIG_SYSROOT_DIR" \
             -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
-            -DBUILD_BPFTIME_DAEMON=OFF \
             -DBPFTIME_ENABLE_UNIT_TESTING=ON \
             -DENABLE_EBPF_VERIFIER=OFF \
             -DBPFTIME_LLVM_JIT=ON \
@@ -101,7 +128,8 @@ jobs:
         run: |
           export PKG_CONFIG_SYSROOT_DIR="$RUNNER_TEMP/riscv64-sysroot"
           export PKG_CONFIG_LIBDIR="$PKG_CONFIG_SYSROOT_DIR/usr/lib/riscv64-linux-gnu/pkgconfig:$PKG_CONFIG_SYSROOT_DIR/usr/share/pkgconfig"
-          cmake --build build --target bpftime-agent bpftime_runtime_tests bpftime_trap_uprobe_attach_tests -j$(nproc)
+          JOBS=$(nproc); [ "$JOBS" -gt 4 ] && JOBS=4
+          cmake --build build --target bpftime-agent bpftime_runtime_tests bpftime_trap_uprobe_attach_tests -j"$JOBS"
 
       - name: Run trap backend tests under qemu-user
         run: |

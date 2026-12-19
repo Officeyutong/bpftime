@@ -49,25 +49,18 @@ extern "C" int _libbpf_print(libbpf_print_level level, const char *fmt,
 
 bool emit_llvm_ir = false;
 
-int empty_helper()
+int empty_helper() noexcept
 {
-	std::cerr << "Empty helper called" << std::endl;
+	std::fprintf(stderr, "Empty helper called\n");
 	return 0;
 }
 
-bpftime::bpftime_helper_group create_all_helpers()
+static void register_all_empty_helpers(bpftime::bpftime_prog &prog)
 {
-	bpftime::bpftime_helper_group helper_group;
-	for (int i = 0; i < 1000; i++) {
-		// add empty helpers so that we can be compatible with other use
-		// cases
-		bpftime::bpftime_helper_info info;
-		info.index = i;
-		info.name = "empty_helper";
-		info.fn = (void *)empty_helper;
-		helper_group.register_helper(info);
+	for (unsigned i = 0; i < 1000; i++) {
+		prog.bpftime_prog_register_raw_helper(
+			{ i, "empty_helper", empty_helper });
 	}
-	return helper_group;
 }
 
 static int build_ebpf_program(const std::string &ebpf_elf,
@@ -88,13 +81,18 @@ static int build_ebpf_program(const std::string &ebpf_elf,
 		bpftime::bpftime_prog bpftime_prog(
 			(const ebpf_inst *)bpf_program__insns(prog),
 			bpf_program__insn_cnt(prog), name);
-		auto helper_group = create_all_helpers();
-		helper_group.add_helper_group_to_prog(&bpftime_prog);
+		register_all_empty_helpers(bpftime_prog);
 		bpftime_prog.bpftime_prog_load(true);
 		auto vm = bpftime_prog.get_vm();
-		// The vm instance should not be empty
-		assert(vm && vm->vm_instance);
+		if (!vm || !vm->vm_instance) {
+			SPDLOG_ERROR("Failed to create VM instance for {}", name);
+			return 1;
+		}
 		auto result = vm->vm_instance->do_aot_compile(emit_llvm_ir);
+		if (result.empty()) {
+			SPDLOG_ERROR("Failed to AOT compile program {}", name);
+			return 1;
+		}
 		auto out_path = output / (std::string(name) + ".o");
 		std::ofstream ofs(out_path, std::ios::binary);
 		ofs.write((const char *)result.data(), result.size());
@@ -109,24 +107,28 @@ static int compile_ebpf_program(const std::filesystem::path &output)
 	bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
 	const handler_manager *manager =
 		shm_holder.global_shared_memory.get_manager();
-	size_t handler_size = manager->size();
 	for (size_t i = 0; i < manager->size(); i++) {
-		if (std::holds_alternative<bpf_prog_handler>(
-			    manager->get_handler(i))) {
-			bpf_prog_handler &prog =
-				(bpf_prog_handler &)std::get<bpf_prog_handler>(
-					manager->get_handler(i));
+		if (const auto *prog_ptr = std::get_if<bpf_prog_handler>(
+			    &manager->get_handler(i))) {
+			auto &prog = const_cast<bpf_prog_handler &>(*prog_ptr);
 			auto new_prog = bpftime_prog(prog.insns.data(),
 						     prog.insns.size(),
 						     prog.name.c_str());
-			auto helper_group = create_all_helpers();
-			helper_group.add_helper_group_to_prog(&new_prog);
+			register_all_empty_helpers(new_prog);
 			new_prog.bpftime_prog_load(true);
 			auto vm = new_prog.get_vm();
-			// The vm instance should not be empty
-			assert(vm && vm->vm_instance);
+			if (!vm || !vm->vm_instance) {
+				SPDLOG_ERROR("Failed to create VM instance for {}",
+					     prog.name.c_str());
+				return 1;
+			}
 			auto result =
 				vm->vm_instance->do_aot_compile(emit_llvm_ir);
+			if (result.empty()) {
+				SPDLOG_ERROR("Failed to AOT compile program {}",
+					     prog.name.c_str());
+				return 1;
+			}
 			auto out_path = output /
 					(std::string(prog.name.c_str()) + ".o");
 			std::ofstream ofs(out_path, std::ios::binary);
@@ -165,11 +167,9 @@ static int load_ebpf_program(const std::filesystem::path &elf, int id)
 		SPDLOG_ERROR("Invalid id {} not exist", id);
 		return 1;
 	}
-	if (std::holds_alternative<bpf_prog_handler>(
-		    manager->get_handler(id))) {
-		bpf_prog_handler &prog =
-			(bpf_prog_handler &)std::get<bpf_prog_handler>(
-				manager->get_handler(id));
+	if (const auto *prog_ptr =
+		    std::get_if<bpf_prog_handler>(&manager->get_handler(id))) {
+		auto &prog = const_cast<bpf_prog_handler &>(*prog_ptr);
 		// update the aot_insns in share memory
 		prog.aot_insns.resize(file_buf.size());
 		std::copy(file_buf.begin(), file_buf.end(),
@@ -179,7 +179,6 @@ static int load_ebpf_program(const std::filesystem::path &elf, int id)
 		SPDLOG_ERROR("Invalid id {} not a bpf program", id);
 		return 1;
 	}
-	return 0;
 }
 
 static int run_ebpf_program(const std::filesystem::path &elf,
@@ -287,7 +286,9 @@ int main(int argc, const char **argv)
 	load_command.add_description(
 		"Load an eBPF AOTed ELF file into shared memory");
 	load_command.add_argument("PATH").help("Path to the ELF file");
-	load_command.add_argument("ID").help("ID of the program to load");
+	load_command.add_argument("ID")
+		.help("ID of the program to load")
+		.scan<'d', int>();
 
 	program.add_subparser(load_command);
 	program.add_subparser(build_command);
@@ -324,9 +325,8 @@ int main(int argc, const char **argv)
 		return compile_ebpf_program(
 			compile_command.get<std::string>("output"));
 	} else if (program.is_subcommand_used(load_command)) {
-		auto id_str = load_command.get<std::string>("ID");
 		return load_ebpf_program(load_command.get<std::string>("PATH"),
-					 atoi(id_str.c_str()));
+					 load_command.get<int>("ID"));
 	}
 	return 0;
 }
